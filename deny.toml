@@ -19,6 +19,11 @@ ignore = [
   # proc-macro-error2 unmaintained (via iai-callgrind-macros; author confirms
   # no further maintenance, no released successor dependency yet).
   "RUSTSEC-2026-0173",
+  # pin-utils unmaintained (archived by rust-lang 2026-10; all versions,
+  # patched = []). Enters exclusively via loom (dev-dependency, test
+  # scheduler only — never ships in the published library). Owner: WyattAu
+  # estate ops (expires 2027-03-04).
+  "RUSTSEC-2026-0441",
 ]
 
 [licenses]
