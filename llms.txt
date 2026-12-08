@@ -1,10 +1,10 @@
 # shm-rings
 
-> . Part of the WyattAu estate: https://wyattsnotes.wyattau.com
+> Lock-free shared-memory SPMC ring: power-of-two masked, cache-line aligned, zero SeqCst, loom+miri verified. Part of the WyattAu estate: https://wyattsnotes.wyattau.com
 
 ## Crates
 
-- [shm-rings](https://docs.rs/shm-rings): v?, 
+- [shm-rings](https://docs.rs/shm-rings): v1.0.0, Lock-free shared-memory SPMC ring: power-of-two masked, cache-line aligned, zero SeqCst, loom+miri verified
 
 ## Docs
 
