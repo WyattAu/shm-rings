@@ -5,7 +5,9 @@
 use std::fs::OpenOptions;
 use std::io::{Seek, SeekFrom, Write};
 
-use shm_rings::{ShmRingError, SpmcRingBuffer, HEADER_SIZE, MAGIC, MAX_READERS, VERSION};
+#[cfg(not(feature = "layout-v2"))]
+use shm_rings::VERSION;
+use shm_rings::{ShmRingError, SpmcRingBuffer, HEADER_SIZE, MAGIC, MAX_READERS};
 
 type U64Ring = SpmcRingBuffer<u64>;
 
@@ -157,16 +159,54 @@ fn version_mismatch_detected() {
     let path = dir.path().join("version.ring");
     drop(U64Ring::create_new(&path, 8).unwrap());
 
+    // A version no build knows (2 is valid when `layout-v2` is enabled).
+    let unknown = 99u32;
     let mut f = OpenOptions::new().write(true).open(&path).unwrap();
     f.seek(SeekFrom::Start(8)).unwrap(); // version: u32 at offset 8
-    f.write_all(&(VERSION + 1).to_le_bytes()).unwrap();
+    f.write_all(&unknown.to_le_bytes()).unwrap();
+    f.sync_all().unwrap();
+    drop(f);
+
+    match U64Ring::open_existing(&path) {
+        Err(ShmRingError::VersionMismatch { expected, got }) => {
+            // `expected` names the newest version this build can interpret.
+            #[cfg(feature = "layout-v2")]
+            assert_eq!(expected, shm_rings::VERSION_V2);
+            #[cfg(not(feature = "layout-v2"))]
+            assert_eq!(expected, VERSION);
+            assert_eq!(got, unknown);
+        }
+        other => panic!("expected VersionMismatch, got {other:?}"),
+    }
+}
+
+/// A v2 file (detection prefix only: magic at 0, version 2 at 8) must be
+/// refused loudly by a build without the `layout-v2` capability, never
+/// misinterpreted as v1.
+#[cfg(not(feature = "layout-v2"))]
+#[test]
+fn future_v2_layout_refused_without_feature() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2.ring");
+    let mut f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .unwrap();
+    // Full v2 header size, zeroed except the frozen detection prefix.
+    f.set_len(704).unwrap();
+    f.seek(SeekFrom::Start(0)).unwrap();
+    f.write_all(&MAGIC.to_ne_bytes()).unwrap();
+    f.seek(SeekFrom::Start(8)).unwrap();
+    f.write_all(&2u32.to_ne_bytes()).unwrap();
     f.sync_all().unwrap();
     drop(f);
 
     match U64Ring::open_existing(&path) {
         Err(ShmRingError::VersionMismatch { expected, got }) => {
             assert_eq!(expected, VERSION);
-            assert_eq!(got, VERSION + 1);
+            assert_eq!(got, 2);
         }
         other => panic!("expected VersionMismatch, got {other:?}"),
     }

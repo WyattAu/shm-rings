@@ -20,7 +20,7 @@ producer ──try_push(&mut)──▶ [ ring file / mmap ] ──try_pop(&self)
                             └──signal(eventfd)──▶ pop_blocking (v0.2, `notify`)
 ```
 
-- 256-byte versioned header (4 cache lines, never shares a line with slot data)
+- 256-byte versioned header (4 cache lines, never shares a line with slot data); optional v2 layout (`layout-v2` feature) gives every post-open writer its own cacheline (ADR-0001)
 - power-of-two masked indices; no modulo on the hot path
 - `try_push -> bool` under backpressure; **zero `SeqCst`** anywhere
 - **zero-copy loans** (v0.2): `claim` → `Loan` (borrow the mapped slot) →
@@ -216,6 +216,14 @@ before trusting a byte. Files too short fail with `FileTooShort`; foreign or
 damaged files fail with `HeaderCorruption`; version skew fails with
 `VersionMismatch`. Clean-break v1: no byte compatibility with any prior
 format.
+
+The optional `layout-v2` feature adds a 704-byte v2 header where `write_idx`,
+each reader cursor, and `total_written` each own a cacheline
+(`docs/adr/0001-ring-header-v2.md`). It is a capability, not a behavior
+switch: `create_new` still writes v1, `create_new_v2` /
+`create_new_with_readers_v2` write v2, and `open_existing` detects either.
+A build without the feature refuses v2 files with `VersionMismatch` rather
+than misreading them.
 
 ## Benchmarks
 

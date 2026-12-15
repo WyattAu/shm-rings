@@ -30,6 +30,11 @@ std = []
 loom = ["dep:loom"]
 # Linux eventfd-based wakeup for blocking consumers (`notify` module).
 notify = ["dep:libc"]
+# v2 header layout: one cacheline per post-open writer (see
+# docs/adr/0001-ring-header-v2.md). Capability only: `create_new` keeps
+# writing the byte-compatible v1 layout, v2 creation is explicit, and both
+# layouts are readable when this is on.
+layout-v2 = []
 
 [[test]]
 name = "integration"
@@ -40,6 +45,10 @@ name = "proptest"
 [[test]]
 name = "loom"
 required-features = ["loom"]
+
+[[test]]
+name = "layout_v2"
+required-features = ["layout-v2"]
 
 [[test]]
 name = "loan"

@@ -162,6 +162,15 @@
 //! Clean-break v1 ([`VERSION`]): the 256-byte header is versioned from day
 //! one and validated on open. No byte compatibility with any prior format
 //! is attempted; a mismatch fails with [`ShmRingError::VersionMismatch`].
+//!
+//! The optional `layout-v2` feature adds the 704-byte v2 header
+//! ([`VERSION_V2`], [`HEADER_SIZE_V2`], [`RingHeaderV2`]) where every
+//! post-open writer owns a cacheline; see `docs/adr/0001-ring-header-v2.md`.
+//! It is a capability, not a behavior switch: [`SpmcRingBuffer::create_new`]
+//! keeps writing v1 and v2 rings are created explicitly with
+//! [`SpmcRingBuffer::create_new_v2`]. Opening detects the version; a build
+//! without the feature refuses v2 files with
+//! [`ShmRingError::VersionMismatch`] instead of misreading them.
 
 #![deny(missing_docs)]
 #![deny(unsafe_op_in_unsafe_fn)]
@@ -183,5 +192,7 @@ pub mod status;
 
 pub use error::ShmRingError;
 pub use header::{RingHeader, HEADER_SIZE, MAGIC, MAX_READERS, VERSION};
+#[cfg(feature = "layout-v2")]
+pub use header::{RingHeaderV2, HEADER_SIZE_V2, VERSION_V2};
 pub use loan::Loan;
 pub use ring::SpmcRingBuffer;

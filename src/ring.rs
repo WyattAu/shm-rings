@@ -133,7 +133,7 @@ use std::marker::PhantomData;
 use std::mem::{align_of, size_of};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{
-    AtomicU64,
+    AtomicU32, AtomicU64,
     Ordering::{Acquire, Relaxed, Release},
 };
 
@@ -141,11 +141,123 @@ use memmap2::MmapMut;
 use zerocopy::{FromBytes, Immutable};
 
 use crate::error::ShmRingError;
-use crate::header::{RingHeader, HEADER_SIZE, MAX_READERS};
+use crate::header::{RingHeader, HEADER_SIZE, MAGIC, MAX_READERS, VERSION};
+#[cfg(feature = "layout-v2")]
+use crate::header::{RingHeaderV2, HEADER_SIZE_V2, VERSION_V2};
 use crate::padding::Padded;
 
-/// Byte offset where slot data begins (immediately after the header).
-const DATA_OFFSET: usize = HEADER_SIZE;
+/// Which header layout an open ring handle uses.
+///
+/// The version word at offset 8 of the mapping is the discriminator (the
+/// `magic`/`version` prefix is frozen across layouts); see
+/// `docs/adr/0001-ring-header-v2.md`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Layout {
+    /// 256-byte [`RingHeader`] (`VERSION` 1).
+    V1,
+    /// 704-byte [`RingHeaderV2`] (`VERSION_V2` 2, feature `layout-v2`).
+    #[cfg(feature = "layout-v2")]
+    V2,
+}
+
+impl Layout {
+    /// Size of this layout's header, which is also the slot data offset.
+    fn header_size(self) -> usize {
+        match self {
+            Self::V1 => HEADER_SIZE,
+            #[cfg(feature = "layout-v2")]
+            Self::V2 => HEADER_SIZE_V2,
+        }
+    }
+}
+
+/// [`ShmRingError::VersionMismatch`] naming the closest supported version.
+///
+/// Older-than-base files point at the base version; newer files point at the
+/// newest version this build can interpret (which is v1 without the
+/// `layout-v2` feature and v2 with it).
+fn unsupported_version(got: u32) -> ShmRingError {
+    #[cfg(feature = "layout-v2")]
+    let newest = VERSION_V2;
+    #[cfg(not(feature = "layout-v2"))]
+    let newest = VERSION;
+    ShmRingError::VersionMismatch {
+        expected: if got < VERSION { VERSION } else { newest },
+        got,
+    }
+}
+
+/// Typed view over whichever header version an open handle uses.
+///
+/// Every accessor dispatches on the version once; the match is a single
+/// predictable branch and, in a build without `layout-v2`, the enum has one
+/// variant so the dispatch compiles away entirely.
+#[derive(Clone, Copy)]
+pub(crate) enum HeaderPtr {
+    /// v1 header at the base of the mapping.
+    V1(*mut RingHeader),
+    /// v2 header at the base of the mapping (feature `layout-v2`).
+    #[cfg(feature = "layout-v2")]
+    V2(*mut RingHeaderV2),
+}
+
+/// Dispatches one header accessor to the layout this handle opened.
+///
+/// `$p` is the binding each match arm introduces; the expression `$e` is
+/// written at the call site in terms of it.
+macro_rules! dispatch {
+    ($self:ident, $p:ident, $e:expr) => {
+        match $self {
+            // SAFETY: each variant holds a pointer to a fully initialized
+            // header at the base of the mapping owned by the ring handle.
+            // Headers contain only atomics, so a shared reference is valid
+            // for the duration of the expression and cannot be invalidated
+            // by concurrent writers.
+            Self::V1($p) => unsafe { $e },
+            #[cfg(feature = "layout-v2")]
+            // SAFETY: same argument as the v1 arm.
+            Self::V2($p) => unsafe { $e },
+        }
+    };
+}
+
+impl HeaderPtr {
+    pub(crate) fn write_idx(self, ord: std::sync::atomic::Ordering) -> u64 {
+        dispatch!(self, p, (&*p).write_idx(ord))
+    }
+
+    pub(crate) fn set_write_idx(self, v: u64, ord: std::sync::atomic::Ordering) {
+        dispatch!(self, p, (&*p).set_write_idx(v, ord))
+    }
+
+    pub(crate) fn read_idx(self, i: usize, ord: std::sync::atomic::Ordering) -> u64 {
+        dispatch!(self, p, (&*p).read_idx(i, ord))
+    }
+
+    pub(crate) fn set_read_idx(self, i: usize, v: u64, ord: std::sync::atomic::Ordering) {
+        dispatch!(self, p, (&*p).set_read_idx(i, v, ord))
+    }
+
+    pub(crate) fn slowest_read_idx(
+        self,
+        num_readers: usize,
+        ord: std::sync::atomic::Ordering,
+    ) -> u64 {
+        dispatch!(self, p, (&*p).slowest_read_idx(num_readers, ord))
+    }
+
+    pub(crate) fn total_written(self, ord: std::sync::atomic::Ordering) -> u64 {
+        dispatch!(self, p, (&*p).total_written(ord))
+    }
+
+    pub(crate) fn bump_total_written(self, ord: std::sync::atomic::Ordering) {
+        dispatch!(self, p, (&*p).bump_total_written(ord))
+    }
+
+    pub(crate) fn num_readers(self, ord: std::sync::atomic::Ordering) -> usize {
+        dispatch!(self, p, (&*p).num_readers(ord))
+    }
+}
 
 /// A fixed-capacity, single-producer / multi-consumer, lock-free ring buffer
 /// backed by a shared-memory-mapped file.
@@ -184,15 +296,18 @@ pub struct SpmcRingBuffer<T: Copy + FromBytes + Immutable> {
     ///
     /// # Self-referential layout (deliberate, and sound)
     ///
-    /// `header` is `mmap.as_ptr()` cast to `*mut RingHeader`. This is not a
-    /// fragile "pointer into a struct that may move" pattern: the pointer
-    /// targets the *mapping*, not the struct. `MmapMut` is a handle (an
-    /// address + length obtained from `mmap(2)`); moving `SpmcRingBuffer`
-    /// moves the handle, and the mapped pages stay at the same virtual
-    /// address until `MmapMut` is dropped, at which point the mapping is
-    /// unmapped and this pointer must never be used again (it isn't — no
-    /// method runs after `Drop` starts).
-    header: *mut RingHeader,
+    /// `header` is `mmap.as_ptr()` cast to the header struct of the version
+    /// found on open. This is not a fragile "pointer into a struct that may
+    /// move" pattern: the pointer targets the *mapping*, not the struct.
+    /// `MmapMut` is a handle (an address + length obtained from `mmap(2)`);
+    /// moving `SpmcRingBuffer` moves the handle, and the mapped pages stay
+    /// at the same virtual address until `MmapMut` is dropped, at which
+    /// point the mapping is unmapped and this pointer must never be used
+    /// again (it isn't - no method runs after `Drop` starts).
+    header: HeaderPtr,
+    /// Byte offset where slot data begins: the header size of the layout
+    /// this handle opened (256 for v1, 704 for v2).
+    data_offset: usize,
     /// Number of slots; always a power of two (validated by the
     /// constructors).
     capacity: usize,
@@ -282,6 +397,44 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         capacity: usize,
         num_readers: usize,
     ) -> Result<Self, ShmRingError> {
+        Self::create_with_layout(path.as_ref(), capacity, num_readers, Layout::V1)
+    }
+
+    /// [`Self::create_new`], but writes the v2 header layout (feature
+    /// `layout-v2`).
+    ///
+    /// The default [`Self::create_new`] always writes v1, even in a build
+    /// with `layout-v2` enabled: the feature is a capability, not a
+    /// behavior switch, so enabling it cannot silently change the on-disk
+    /// format. Both layouts are opened through [`Self::open_existing`],
+    /// which detects the version.
+    #[cfg(feature = "layout-v2")]
+    pub fn create_new_v2(path: impl AsRef<Path>, capacity: usize) -> Result<Self, ShmRingError> {
+        Self::create_new_with_readers_v2(path, capacity, MAX_READERS)
+    }
+
+    /// [`Self::create_new_with_readers`], but writes the v2 header layout
+    /// (feature `layout-v2`).
+    ///
+    /// # Panics
+    ///
+    /// Same as [`Self::create_new_with_readers`].
+    #[cfg(feature = "layout-v2")]
+    pub fn create_new_with_readers_v2(
+        path: impl AsRef<Path>,
+        capacity: usize,
+        num_readers: usize,
+    ) -> Result<Self, ShmRingError> {
+        Self::create_with_layout(path.as_ref(), capacity, num_readers, Layout::V2)
+    }
+
+    /// Shared body of the `create_new*` constructors.
+    fn create_with_layout(
+        path: &Path,
+        capacity: usize,
+        num_readers: usize,
+        layout: Layout,
+    ) -> Result<Self, ShmRingError> {
         if capacity == 0 || !capacity.is_power_of_two() {
             return Err(ShmRingError::InvalidCapacity { got: capacity });
         }
@@ -297,7 +450,7 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             size_of::<T>() > 0,
             "zero-sized record types are not supported: every slot must occupy bytes in the mapping"
         );
-        let path = path.as_ref().to_path_buf();
+        let path = path.to_path_buf();
         if path.exists() {
             return Err(ShmRingError::AlreadyExists);
         }
@@ -310,7 +463,8 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
                 std::io::ErrorKind::AlreadyExists => ShmRingError::AlreadyExists,
                 _ => ShmRingError::Io(e),
             })?;
-        let len = (HEADER_SIZE + capacity * size_of::<T>()) as u64;
+        let data_offset = layout.header_size();
+        let len = (data_offset + capacity * size_of::<T>()) as u64;
         file.set_len(len)?;
 
         // SAFETY: `file` is a valid opened file handle of length `len` >= 1;
@@ -319,21 +473,40 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         let mut mmap = unsafe { MmapMut::map_mut(&file) }?;
         drop(file);
 
-        // SAFETY: `mmap` covers `len` >= HEADER_SIZE == size_of::<RingHeader>()
-        // bytes, is page-aligned (and 64 >= page alignment), and the header is
-        // fully initialized before any other thread or process can map this
-        // brand-new file. The plain `ptr::write` is therefore safe: there is no
-        // concurrent observer yet; later openers synchronize via the Acquire
-        // loads in `RingHeader::validate`.
-        let header: *mut RingHeader = mmap.as_mut_ptr().cast();
-        // SAFETY: target is within the mapping (invariant above) and
-        // uninitialized-but-allocated; `ptr::write` overwrites it wholesale
-        // without reading.
-        unsafe { header.write(RingHeader::new((capacity - 1) as u64, num_readers)) };
+        let mask = (capacity - 1) as u64;
+        let base: *mut u8 = mmap.as_mut_ptr();
+        let header = match layout {
+            Layout::V1 => {
+                // SAFETY: `mmap` covers `len` >= HEADER_SIZE ==
+                // size_of::<RingHeader>() bytes, is page-aligned (and 64 >=
+                // page alignment), and the header is fully initialized
+                // before any other thread or process can map this brand-new
+                // file. The plain `ptr::write` is therefore safe: there is
+                // no concurrent observer yet; later openers synchronize via
+                // the Acquire loads in `RingHeader::validate`.
+                unsafe {
+                    base.cast::<RingHeader>()
+                        .write(RingHeader::new(mask, num_readers))
+                };
+                HeaderPtr::V1(base.cast())
+            }
+            #[cfg(feature = "layout-v2")]
+            Layout::V2 => {
+                // SAFETY: same argument as the v1 arm; `len` is
+                // HEADER_SIZE_V2 + slots, so the v2 header fits and is
+                // 64-byte aligned at the page-aligned base.
+                unsafe {
+                    base.cast::<RingHeaderV2>()
+                        .write(RingHeaderV2::new(mask, num_readers))
+                };
+                HeaderPtr::V2(base.cast())
+            }
+        };
 
         Ok(Self {
             mmap,
             header,
+            data_offset,
             capacity,
             path,
             claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
@@ -373,7 +546,8 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             .open(&path)?;
 
         // Header-only size floor before mapping: mapping a smaller file and
-        // reading the header would itself be out-of-bounds.
+        // reading the header would itself be out-of-bounds. Every layout is
+        // at least one v1 header, so this floor is version-independent.
         let file_len = file.metadata()?.len();
         if file_len < HEADER_SIZE as u64 {
             return Err(ShmRingError::FileTooShort {
@@ -387,17 +561,60 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         let mmap = unsafe { MmapMut::map_mut(&file) }?;
         drop(file);
 
-        // SAFETY: mapping covers file_len >= HEADER_SIZE bytes, page-aligned;
-        // header fields are all atomics, so creating a shared reference to it
-        // (aliasable, immutable, no interior non-atomic mutability) is sound.
-        let header: *const RingHeader = mmap.as_ptr().cast();
-        // SAFETY: pointer valid for reads per the invariant above.
-        let hdr: &RingHeader = unsafe { &*header };
-        hdr.validate()?;
+        let base: *mut u8 = mmap.as_ptr().cast_mut();
+        // SAFETY: the mapping covers file_len >= HEADER_SIZE bytes and is
+        // page-aligned. `magic` is an AtomicU64 at offset 0 in every header
+        // version, fully initialized before the file was ever shared.
+        let magic = unsafe { &*base.cast::<AtomicU64>() }.load(Acquire);
+        if magic != MAGIC {
+            return Err(ShmRingError::HeaderCorruption {
+                field: "magic",
+                expected: MAGIC,
+                got: magic,
+            });
+        }
+        // SAFETY: same mapping; the version word is an AtomicU32 at offset 8
+        // in every header version (the frozen detection prefix documented in
+        // `header.rs`).
+        let version = unsafe { &*base.add(8).cast::<AtomicU32>() }.load(Acquire);
 
-        let mask = hdr.capacity_mask(Acquire);
+        let (header, data_offset, mask) = match version {
+            VERSION => {
+                // SAFETY: file_len >= HEADER_SIZE and the base is
+                // page-aligned, satisfying RingHeader's 64-byte alignment;
+                // the header region is fully initialized.
+                let hdr: &RingHeader = unsafe { &*base.cast::<RingHeader>() };
+                hdr.validate()?;
+                (
+                    HeaderPtr::V1(base.cast()),
+                    HEADER_SIZE,
+                    hdr.capacity_mask(Acquire),
+                )
+            }
+            #[cfg(feature = "layout-v2")]
+            VERSION_V2 => {
+                if file_len < HEADER_SIZE_V2 as u64 {
+                    return Err(ShmRingError::FileTooShort {
+                        expected: HEADER_SIZE_V2 as u64,
+                        got: file_len,
+                    });
+                }
+                // SAFETY: file_len >= HEADER_SIZE_V2 and the base is
+                // page-aligned, satisfying RingHeaderV2's 64-byte alignment;
+                // the header region is fully initialized.
+                let hdr: &RingHeaderV2 = unsafe { &*base.cast::<RingHeaderV2>() };
+                hdr.validate()?;
+                (
+                    HeaderPtr::V2(base.cast()),
+                    HEADER_SIZE_V2,
+                    hdr.capacity_mask(Acquire),
+                )
+            }
+            got => return Err(unsupported_version(got)),
+        };
+
         let capacity = (mask + 1) as usize;
-        let expected = (HEADER_SIZE + capacity * size_of::<T>()) as u64;
+        let expected = (data_offset + capacity * size_of::<T>()) as u64;
         if file_len < expected {
             return Err(ShmRingError::FileTooShort {
                 expected,
@@ -407,9 +624,8 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
 
         Ok(Self {
             mmap,
-            // SAFETY: same allocation as `header` above; mutability is fine —
-            // writes go only through the atomics' interior mutability.
-            header: header.cast_mut(),
+            header,
+            data_offset,
             capacity,
             path,
             claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
@@ -418,27 +634,22 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         })
     }
 
-    /// Shared view of the header.
-    pub(crate) fn hdr(&self) -> &RingHeader {
-        // SAFETY: `self.header` points at the base of `self.mmap`, which is
-        // alive and mapped for `'_` of the returned reference; the header
-        // region is fully initialized (constructor) and contains only
-        // atomics, so a shared reference cannot be invalidated by concurrent
-        // writers.
-        unsafe { &*self.header }
+    /// Shared view of the header, dispatched on the layout version.
+    pub(crate) fn hdr(&self) -> HeaderPtr {
+        self.header
     }
 
     /// Pointer to slot `idx` (unmasked `u64` index; masked here).
     pub(crate) fn slot_ptr(&self, idx: u64) -> *mut T {
         let slot = (idx & (self.capacity as u64 - 1)) as usize;
-        let offset = DATA_OFFSET + slot * size_of::<T>();
+        let offset = self.data_offset + slot * size_of::<T>();
         // SAFETY: `self.mmap.as_ptr()` is the mapping base; the mapping is
-        // `HEADER_SIZE + capacity * size_of::<T>()` bytes long and
+        // `data_offset + capacity * size_of::<T>()` bytes long and
         // `offset + size_of::<T>()` == that length exactly at `slot ==
         // capacity - 1`, so the byte range is in-bounds. Alignment holds:
-        // DATA_OFFSET (256) and the slot stride are multiples of
-        // `align_of::<T>()` (<= 64, checked by the constructors), and the
-        // base is page-aligned.
+        // the data offset (256 or 704, both multiples of 64) and the slot
+        // stride are multiples of `align_of::<T>()` (<= 64, checked by the
+        // constructors), and the base is page-aligned.
         unsafe { self.mmap.as_ptr().cast_mut().byte_add(offset).cast::<T>() }
     }
 
