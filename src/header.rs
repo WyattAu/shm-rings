@@ -44,7 +44,7 @@ pub const HEADER_SIZE: usize = 256;
 /// | 0      | `magic`         | [`MAGIC`] identity marker                    |
 /// | 8      | `version`       | [`VERSION`]                                  |
 /// | 12     | `num_readers`   | valid reader cursors (`= MAX_READERS`)       |
-/// | 16     | `_pad1`         | pad to keep `write_idx` line-local           |
+/// | 16     | `_pad1`         | explicit pad (offset table stability)       |
 /// | 24     | `write_idx`     | total messages ever published                |
 /// | 32     | `read_indices`  | per-reader consumed counter (`MAX_READERS`)  |
 /// | 96     | `capacity_mask` | `capacity - 1` (capacity is a power of two)  |
@@ -53,16 +53,43 @@ pub const HEADER_SIZE: usize = 256;
 ///
 /// The struct is never accessed bytewise; every open maps the file and casts
 /// the base pointer here, so all reads/writes go through the atomics.
+///
+/// Cacheline triage (CACHELINE-STANDARD CL-4, audit CL-A): the offsets below
+/// are the on-disk format, machine-checked by the `offset_of!` assertions, so
+/// padding cannot be inserted without a `VERSION`-bumping layout change.
+/// `magic`/`version`/`num_readers`/`capacity_mask` are written once by
+/// [`RingHeader::new`] before the mapping is shared and are read-only
+/// afterwards; [`RingHeader::validate`] orders them with `Acquire` loads.
+/// `write_idx`/`total_written` have exactly one writer (the producer) and
+/// `read_indices[r]` exactly one (reader `r`), but producer and reader state
+/// do share lines in this format (see the per-field notes).
 #[repr(C, align(64))]
 pub struct RingHeader {
+    /// Identity marker. Init-only: written before sharing, read-only after.
     magic: AtomicU64,
+    /// On-disk format version. Init-only (see `magic`); adjacent to `magic`
+    /// is not a false-sharing case because neither is ever written after
+    /// open.
     version: AtomicU32,
+    /// Provisioned reader count. Init-only (see `magic`).
     num_readers: AtomicU32,
+    /// Explicit padding: keeps the offset table below stable.
     _pad1: u64,
+    /// Producer-published stream position (single writer: the producer).
+    /// Shares a line with `read_indices[0..4]` (reader-written) in the v1
+    /// format. That sharing is real, but separating them changes the pinned
+    /// on-disk offsets, i.e. a `VERSION`-bumping format change that needs an
+    /// ADR; the v1 layout is unchanged here.
     write_idx: AtomicU64,
+    /// Per-reader consumed cursors (one writer each: reader `r`).
+    /// `read_indices[4..8]` share the next line with `capacity_mask` and
+    /// `total_written`; same format-change caveat as `write_idx`.
     read_indices: [AtomicU64; MAX_READERS],
+    /// `capacity - 1`. Init-only (see `magic`).
     capacity_mask: AtomicU64,
+    /// Monotonic push counter (single writer: the producer).
     total_written: AtomicU64,
+    /// Pad out to the documented 256-byte header.
     _pad_to_256: [u64; 18],
 }
 

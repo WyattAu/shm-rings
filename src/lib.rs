@@ -177,6 +177,7 @@ pub mod loan;
 pub mod loom_ring;
 #[cfg(all(feature = "notify", target_os = "linux"))]
 pub mod notify;
+mod padding;
 pub mod ring;
 pub mod status;
 

@@ -27,21 +27,35 @@ use loom::sync::atomic::{
 use loom::sync::Arc;
 
 use crate::header::MAX_READERS;
+use crate::padding::Padded;
 
 /// Modeled capacity (kept tiny: loom explores every interleaving).
 const LOOM_CAPACITY: u64 = 2;
 
 /// In-memory loom double of [`crate::SpmcRingBuffer`] (u64 payloads).
+///
+/// Compiled only with `--features loom`; loom explores *interleavings* of the
+/// ordering protocol, not cache coherence (CL-11), so the layout findings
+/// here are documented exceptions rather than optimizations: the double
+/// mirrors the real ring's field layout so the model checks the same code
+/// shape.
 pub struct LoomRing {
+    /// Mirrors the on-disk header's `write_idx`/`read_indices` order: those
+    /// two share a cache line in the real `RingHeader`, whose offsets are the
+    /// pinned file format (see `header.rs`), so the double keeps them
+    /// adjacent too. Padding cannot change what loom explores.
     write_idx: AtomicU64,
     read_indices: [AtomicU64; MAX_READERS],
     /// Participating reader count (mirrors the header's `num_readers`).
     num_readers: usize,
     total_written: AtomicU64,
-    /// Handle-local claim pipeline (mirrors `SpmcRingBuffer::claim_base`).
-    claim_base: [AtomicU64; MAX_READERS],
-    /// Outstanding-loan gate (mirrors `SpmcRingBuffer::loan_depth`).
-    loan_depth: [AtomicU64; MAX_READERS],
+    /// Handle-local claim pipeline (mirrors `SpmcRingBuffer::claim_base`);
+    /// padded per reader for the same reason: one handle can serve several
+    /// readers from different threads (CL-4, CL-7).
+    claim_base: [Padded<AtomicU64>; MAX_READERS],
+    /// Outstanding-loan gate (mirrors `SpmcRingBuffer::loan_depth`), padded
+    /// per reader as in the real handle.
+    loan_depth: [Padded<AtomicU64>; MAX_READERS],
     slots: [UnsafeCell<u64>; LOOM_CAPACITY as usize],
 }
 
@@ -73,8 +87,8 @@ impl LoomRing {
             read_indices: std::array::from_fn(|_| AtomicU64::new(0)),
             num_readers,
             total_written: AtomicU64::new(0),
-            claim_base: std::array::from_fn(|_| AtomicU64::new(0)),
-            loan_depth: std::array::from_fn(|_| AtomicU64::new(0)),
+            claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
+            loan_depth: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             slots: std::array::from_fn(|_| UnsafeCell::new(0)),
         }
     }

@@ -142,6 +142,7 @@ use zerocopy::{FromBytes, Immutable};
 
 use crate::error::ShmRingError;
 use crate::header::{RingHeader, HEADER_SIZE, MAX_READERS};
+use crate::padding::Padded;
 
 /// Byte offset where slot data begins (immediately after the header).
 const DATA_OFFSET: usize = HEADER_SIZE;
@@ -205,13 +206,22 @@ pub struct SpmcRingBuffer<T: Copy + FromBytes + Immutable> {
     /// of truth for what has been consumed. Whenever `claim_base[r]` falls
     /// behind the shared cursor (external pops, pipeline rewind), the next
     /// claim realigns it with `max(claim_base, cursor)`.
-    pub(crate) claim_base: [AtomicU64; MAX_READERS],
+    ///
+    /// Each cursor is [`Padded`]: one handle can serve several readers from
+    /// different threads (the claim CAS retries on concurrent claims), and
+    /// eight bare `AtomicU64`s would all sit on one line, so reader `r`'s
+    /// CAS would invalidate reader `s`'s line (CL-4, CL-7). Cost:
+    /// `MAX_READERS * 64 B` = 512 B for this array instead of 64 B, paid
+    /// once per open handle.
+    pub(crate) claim_base: [Padded<AtomicU64>; MAX_READERS],
     /// Per-reader count of outstanding loans issued by this handle.
     ///
     /// Non-zero blocks `try_pop` for that reader with
     /// [`ShmRingError::LoanOutstanding`]: popping past an open loan would
-    /// un-pin the loaned slot and void the loan's safety guarantee.
-    pub(crate) loan_depth: [AtomicU64; MAX_READERS],
+    /// un-pin the loaned slot and void the loan's safety guarantee. Padded
+    /// for the same reason as `claim_base` (CL-4, CL-7): 512 B instead of
+    /// 64 B, once per handle.
+    pub(crate) loan_depth: [Padded<AtomicU64>; MAX_READERS],
     /// Pins the `T` parameter (the mapping is untyped bytes).
     _marker: PhantomData<T>,
 }
@@ -326,8 +336,8 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             header,
             capacity,
             path,
-            claim_base: std::array::from_fn(|_| AtomicU64::new(0)),
-            loan_depth: std::array::from_fn(|_| AtomicU64::new(0)),
+            claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
+            loan_depth: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             _marker: PhantomData,
         })
     }
@@ -402,8 +412,8 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             header: header.cast_mut(),
             capacity,
             path,
-            claim_base: std::array::from_fn(|_| AtomicU64::new(0)),
-            loan_depth: std::array::from_fn(|_| AtomicU64::new(0)),
+            claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
+            loan_depth: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             _marker: PhantomData,
         })
     }
