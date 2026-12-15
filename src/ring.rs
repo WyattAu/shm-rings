@@ -259,6 +259,25 @@ impl HeaderPtr {
     }
 }
 
+/// Mapping size at which hugepage advice is worthwhile: 2 MiB, the x86
+/// transparent huge page size (HUGEPAGES-STANDARD HP-2). Smaller mappings
+/// keep the kernel default: a 4 KiB page is already the right granularity.
+const THP_MIN_BYTES: usize = 2 * 1024 * 1024;
+
+/// Best-effort `MADV_HUGEPAGE` on a mapping (HUGEPAGES-STANDARD HP-2/HP-3).
+///
+/// Returns whether the kernel accepted the advice. Callers record the answer
+/// and carry on either way: with THP disabled, on a regular-file backing
+/// (HP-6: THP backs shmem/tmpfs, not the page cache), or on any refusal, the
+/// ring is still correct on 4 KiB pages. memmap2 wraps `madvise(2)` safely,
+/// so this adds no unsafe block.
+fn advise_hugepages(mmap: &MmapMut) -> bool {
+    if mmap.len() < THP_MIN_BYTES {
+        return false;
+    }
+    mmap.advise(memmap2::Advice::HugePage).is_ok()
+}
+
 /// A fixed-capacity, single-producer / multi-consumer, lock-free ring buffer
 /// backed by a shared-memory-mapped file.
 ///
@@ -313,6 +332,9 @@ pub struct SpmcRingBuffer<T: Copy + FromBytes + Immutable> {
     capacity: usize,
     /// Path the ring was created from or opened at.
     path: PathBuf,
+    /// Whether `MADV_HUGEPAGE` was accepted for `mmap` at construction
+    /// (see [`Self::thp_advised`]; HUGEPAGES-STANDARD HP-2).
+    thp_advised: bool,
     /// Per-reader claim pipelines for zero-copy loans (see [`crate::loan`]).
     ///
     /// `claim_base[r]` is the next stream index this *handle* will hand out
@@ -371,6 +393,13 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
     ///
     /// Provisions all [`MAX_READERS`] reader cursors as participants; see
     /// [`Self::create_new_with_readers`] to provision fewer.
+    ///
+    /// Mappings of 2 MiB or more are advised `MADV_HUGEPAGE` after the
+    /// mapping is made (HUGEPAGES-STANDARD HP-2); the advice is best-effort
+    /// and its outcome is reported by [`Self::thp_advised`]. THP only backs a
+    /// file mapping on tmpfs/shmem: on a regular-file `path` the advice is
+    /// accepted but ineffective, and huge pages there require hugetlbfs,
+    /// which this crate does not map (HP-6).
     ///
     /// # Panics
     ///
@@ -473,6 +502,11 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         let mut mmap = unsafe { MmapMut::map_mut(&file) }?;
         drop(file);
 
+        // HP-2/HP-3: large long-lived ring mappings get hugepage advice.
+        // Best-effort: the flag records the outcome and a kernel refusal is
+        // never an error (the ring is correct on 4 KiB pages).
+        let thp_advised = advise_hugepages(&mmap);
+
         let mask = (capacity - 1) as u64;
         let base: *mut u8 = mmap.as_mut_ptr();
         let header = match layout {
@@ -509,6 +543,7 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             data_offset,
             capacity,
             path,
+            thp_advised,
             claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             loan_depth: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             _marker: PhantomData,
@@ -526,6 +561,10 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
     /// * [`ShmRingError::FileTooShort`] — file smaller than the layout needs.
     /// * [`ShmRingError::HeaderCorruption`] — bad magic or impossible mask.
     /// * [`ShmRingError::VersionMismatch`] — file written by another version.
+    ///
+    /// The mapping receives the same best-effort `MADV_HUGEPAGE` advice as
+    /// [`Self::create_new`] (HUGEPAGES-STANDARD HP-2), reported by
+    /// [`Self::thp_advised`].
     ///
     /// # Panics
     ///
@@ -622,12 +661,16 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
             });
         }
 
+        // HP-2/HP-3: same best-effort hugepage advice as `create_new`.
+        let thp_advised = advise_hugepages(&mmap);
+
         Ok(Self {
             mmap,
             header,
             data_offset,
             capacity,
             path,
+            thp_advised,
             claim_base: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             loan_depth: std::array::from_fn(|_| Padded(AtomicU64::new(0))),
             _marker: PhantomData,
@@ -804,6 +847,19 @@ impl<T: Copy + FromBytes + Immutable> SpmcRingBuffer<T> {
         &self.path
     }
 
+    /// Whether `MADV_HUGEPAGE` was accepted for this mapping at construction.
+    ///
+    /// `true` only when the mapping is at least 2 MiB and the kernel accepted
+    /// the advice; `false` for smaller rings and whenever THP is unavailable
+    /// (disabled host policy, unsupported platform, refused advice). The
+    /// advice is best-effort by contract (HUGEPAGES-STANDARD HP-3): the ring
+    /// is fully functional on 4 KiB pages and this flag is a diagnostic, not
+    /// a gate. On a regular-file backing the advice can be accepted yet have
+    /// no effect; THP backs shmem/tmpfs mappings only (HP-6).
+    pub fn thp_advised(&self) -> bool {
+        self.thp_advised
+    }
+
     pub(crate) fn check_reader(&self, reader_id: usize) -> Result<(), ShmRingError> {
         let num_readers = self.hdr().num_readers(Acquire);
         if reader_id >= num_readers {
@@ -821,6 +877,7 @@ impl<T: Copy + FromBytes + Immutable> fmt::Debug for SpmcRingBuffer<T> {
         f.debug_struct("SpmcRingBuffer")
             .field("path", &self.path)
             .field("capacity", &self.capacity)
+            .field("thp_advised", &self.thp_advised)
             .field("write_idx", &self.hdr().write_idx(Acquire))
             .field("total_written", &self.hdr().total_written(Acquire))
             .finish()

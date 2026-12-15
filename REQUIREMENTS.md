@@ -9,6 +9,17 @@ memory-mapped file; versioned `RingHeader` validation, power-of-two masked
 indices, per-reader cursors, backpressure-only push, and a POD `status`
 block for cross-process diagnostics.
 
+## Performance class (HUGEPAGES-STANDARD HP-1)
+
+- **MS-1 tier**: L1.
+- **Workload class**: long-lived ring backing (shared file mapping held for
+  the process lifetime). A mapping of 2 MiB or more receives
+  `MADV_HUGEPAGE` after `mmap`, best-effort (HP-2, HP-3); the outcome is
+  reported by `SpmcRingBuffer::thp_advised`. File-backed THP applies only
+  when the caller's path is on tmpfs/shmem; a regular-file path gets huge
+  pages only through hugetlbfs, which this crate does not map (HP-6).
+  The HP-8 measurement recipe lives in `tests/thp.rs`.
+
 ## Functional
 
 | ID | Requirement | Priority |

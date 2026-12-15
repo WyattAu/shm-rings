@@ -21,6 +21,7 @@ libc = { version = "0.2", optional = true }
 [dev-dependencies]
 criterion = "0.5"
 iai-callgrind = "0.16"
+libc = "0.2"
 proptest = "1"
 tempfile = "3"
 

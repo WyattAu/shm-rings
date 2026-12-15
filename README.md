@@ -28,6 +28,9 @@ producer ──try_push(&mut)──▶ [ ring file / mmap ] ──try_pop(&self)
 - **eventfd notification** (v0.2, feature `notify`, Linux): producers
   `push_notified`, consumers `pop_blocking`; kernel parking, no lost wakeups
 - header validated on every open: magic, version, mask, file length
+- large mappings (>= 2 MiB) advised `MADV_HUGEPAGE`, best-effort: fewer minor
+  faults and less dTLB pressure on long-lived rings; the outcome is readable
+  as `thp_advised()` (HUGEPAGES-STANDARD HP-2/HP-3)
 - `#![deny(missing_docs)]`, `#![deny(unsafe_op_in_unsafe_fn)]`,
   `#![warn(clippy::undocumented_unsafe_blocks)]`
 
